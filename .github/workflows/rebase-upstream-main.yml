@@ -1,0 +1,111 @@
+
+name: Rebase Fork on AndroidX Media Main
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rebase-main-build-apk
+  cancel-in-progress: false
+
+jobs:
+  rebase:
+    name: Rebase main-build-apk onto androidx/media main
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout fork branch
+        uses: actions/checkout@v6
+        with:
+          ref: main-build-apk
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch parent repository
+        run: |
+          git remote add upstream https://github.com/androidx/media.git
+
+          git fetch --filter=blob:none --no-tags upstream \
+            +refs/heads/main:refs/remotes/upstream/main
+
+          if git ls-remote --exit-code upstream refs/heads/release >/dev/null 2>&1; then
+            git fetch --filter=blob:none --no-tags upstream \
+              +refs/heads/release:refs/remotes/upstream/release
+          fi
+
+      - name: Validate and rebase fork commits
+        id: rebase
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          EXPECTED_HEAD="$(git rev-parse HEAD)"
+
+          echo "Fork HEAD: $EXPECTED_HEAD"
+          echo "Parent main: $(git rev-parse upstream/main)"
+
+          # Find common ancestor between fork and parent main.
+          BASE="$(git merge-base HEAD upstream/main)"
+
+          if [ -z "$BASE" ]; then
+            echo "::error::No common ancestor found."
+            exit 1
+          fi
+
+          echo "Common ancestor: $BASE"
+
+          echo ""
+          echo "Fork-specific commits:"
+          git log --reverse --oneline "$BASE..HEAD"
+
+          # Protect against accidentally replaying parent release-only commits.
+          if git show-ref --verify --quiet refs/remotes/upstream/release; then
+            while IFS= read -r commit; do
+              if git merge-base --is-ancestor "$commit" upstream/release; then
+                echo "::error::Potential release-only commit detected: $commit"
+                echo "::error::Review branch history before proceeding."
+                exit 1
+              fi
+            done < <(
+              git rev-list --reverse "$BASE..HEAD" --not upstream/main
+            )
+          fi
+
+          # Replay fork commits on top of the latest parent main.
+          git rebase --rebase-merges --onto upstream/main "$BASE"
+
+          NEW_HEAD="$(git rev-parse HEAD)"
+
+          if [ "$NEW_HEAD" = "$EXPECTED_HEAD" ]; then
+            echo "No changes required."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Rebase successful."
+          echo "New HEAD: $NEW_HEAD"
+
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "expected_head=$EXPECTED_HEAD" >> "$GITHUB_OUTPUT"
+
+      - name: Push rebased branch to fork
+        if: steps.rebase.outputs.changed == 'true'
+        env:
+          EXPECTED_HEAD: ${{ steps.rebase.outputs.expected_head }}
+        run: |
+          set -euo pipefail
+
+          git push \
+            --force-with-lease="refs/heads/main-build-apk:$EXPECTED_HEAD" \
+            origin \
+            HEAD:refs/heads/main-build-apk
+
+          echo "Successfully updated main-build-apk!"
