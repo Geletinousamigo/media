@@ -1,3 +1,4 @@
+
 name: GitHub Release with APKs
 
 permissions:
@@ -11,7 +12,8 @@ on:
         required: true
         type: string
       demo_name:
-        description: "Demo module (ex: demo-compose)"
+        description: "Demo module"
+        required: true
         type: choice
         options:
           - demo
@@ -25,6 +27,7 @@ on:
           - demo-shortform
           - demo-surface
           - demo-transformer
+
   push:
     tags:
       - 'v*'
@@ -36,12 +39,13 @@ jobs:
     timeout-minutes: 120
 
     steps:
-
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Copy CI gradle.properties
-        run: mkdir -p ~/.gradle ; cp .github/ci-gradle.properties ~/.gradle/gradle.properties
+        run: |
+          mkdir -p ~/.gradle
+          cp .github/ci-gradle.properties ~/.gradle/gradle.properties
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -54,22 +58,54 @@ jobs:
         with:
           cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
           build-scan-publish: true
-          build-scan-terms-of-use-url: "https://gradle.com/terms-of-service"
-          build-scan-terms-of-use-agree: "yes"
+          build-scan-terms-of-service-url: "https://gradle.com/terms-of-service"
+          build-scan-terms-of-service-agree: "yes"
 
+      # Use the preinstalled Android SDK.
+      # Avoid android-actions/setup-android@v3 because it
+      # attempts to install the obsolete "tools" package.
       - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+        shell: bash
+        run: |
+          set -e
 
-      - name: Accept licenses
-        run: yes | sdkmanager --licenses || true
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+
+          if [ ! -x "$SDKMANAGER" ]; then
+            echo "::error::Android SDK sdkmanager not found at $SDKMANAGER"
+            exit 1
+          fi
+
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+
+          echo "Accepting Android SDK licenses..."
+          yes | "$SDKMANAGER" --licenses
+
+          echo "Installing Android platform tools..."
+          "$SDKMANAGER" --install "platform-tools"
+
+          echo "Android SDK setup completed."
+          "$SDKMANAGER" --list_installed
 
       - name: Show demo projects
         run: |
           ./gradlew projects | grep "Project ':demo"
+
       - name: Build release variant generation
+        shell: bash
         run: |
+          set -euo pipefail
+
           DEMO="${{ inputs.demo_name || 'demos:compose' }}"
-          ./gradlew :$DEMO:assembleDebug
+
+          echo "Building demo module: $DEMO"
+
+          ./gradlew ":$DEMO:assembleDebug"
+
       - name: Create Release
         id: create_release
         uses: actions/create-release@v1
@@ -84,9 +120,23 @@ jobs:
       - name: Upload APKs
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
         run: |
+          set -euo pipefail
+
           TAG="${{ inputs.tag_name || github.ref_name }}"
-      
-          find . -name "*.apk" | while read apk; do
+
+          APK_COUNT=0
+
+          while IFS= read -r -d '' apk; do
+            echo "Uploading: $apk"
             gh release upload "$TAG" "$apk" --clobber
-          done
+            APK_COUNT=$((APK_COUNT + 1))
+          done < <(find . -name "*.apk" -type f -print0)
+
+          if [ "$APK_COUNT" -eq 0 ]; then
+            echo "::error::No APK files were generated."
+            exit 1
+          fi
+
+          echo "Successfully uploaded $APK_COUNT APK file(s)."
