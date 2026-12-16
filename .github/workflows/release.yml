@@ -83,7 +83,9 @@ jobs:
           echo "$SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
 
           echo "Accepting Android SDK licenses..."
+          set +o pipefail
           yes | "$SDKMANAGER" --licenses
+          set -o pipefail
 
           echo "Installing Android platform tools..."
           "$SDKMANAGER" --install "platform-tools"
